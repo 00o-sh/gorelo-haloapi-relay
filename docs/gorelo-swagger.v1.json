@@ -1902,7 +1902,7 @@
           "Assets"
         ],
         "summary": "Lists the patches installed on an agent.",
-        "description": "The patches the agent reported in its last scan, newest install first, with the time of that\r\nscan. Windows and macOS agents. Not paginated. An agent that has never reported returns\r\n`LastScannedOn: null` and no items.",
+        "description": "The patches the agent reported in its last scan, newest install first, with the time of that\r\nscan. Windows and macOS agents. An agent that has never reported returns\r\n`LastScannedOn: null` and no items.\r\n            \r\nThe whole list comes back unless `pageSize` or `cursor` is sent. Either one asks for\r\na page: `Items` then holds that page and `DataContext.Pagination` the cursors and the\r\ntotal. `query` and `excludeDefinitionUpdates` narrow the list either way; antivirus\r\ndefinition updates can make up most of a device's rows.",
         "operationId": "get_v1_assets_agents_agentAssetId_patches",
         "parameters": [
           {
@@ -1913,6 +1913,40 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "Query",
+            "in": "query",
+            "description": "Only patches whose name or KB article id contains this text. Max 200 characters.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ExcludeDefinitionUpdates",
+            "in": "query",
+            "description": "Leave out antivirus definition (security intelligence) updates. Default false.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "Cursor",
+            "in": "query",
+            "description": "Cursor from a previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "PageSize",
+            "in": "query",
+            "description": "Rows per page, 1 to 200. Omit it, and cursor, for the whole list.",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
             }
           }
         ],
@@ -1933,6 +1967,26 @@
               "text/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgentPatchListModelBaseResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectBaseResponse"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectBaseResponse"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectBaseResponse"
                 }
               }
             }
@@ -2130,7 +2184,7 @@
           "Assets"
         ],
         "summary": "Lists the applications installed on an agent.",
-        "description": "The applications the agent reported in its last scan, sorted by name, with the time of that\r\nscan. Not paginated. An agent that has never reported returns `LastScannedOn: null` and\r\nno items.",
+        "description": "The applications the agent reported in its last scan, sorted by name, with the time of that\r\nscan. An agent that has never reported returns `LastScannedOn: null` and no items.\r\n            \r\nThe whole list comes back unless `pageSize` or `cursor` is sent. Either one asks for\r\na page: `Items` then holds that page and `DataContext.Pagination` the cursors and the\r\ntotal. `query` narrows the list either way.",
         "operationId": "get_v1_assets_agents_agentAssetId_apps",
         "parameters": [
           {
@@ -2141,6 +2195,31 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "Query",
+            "in": "query",
+            "description": "Only applications whose name or publisher contains this text. Max 200 characters.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Cursor",
+            "in": "query",
+            "description": "Cursor from a previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "PageSize",
+            "in": "query",
+            "description": "Rows per page, 1 to 200. Omit it, and cursor, for the whole list.",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
             }
           }
         ],
@@ -2161,6 +2240,26 @@
               "text/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgentAppListModelBaseResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectBaseResponse"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectBaseResponse"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectBaseResponse"
                 }
               }
             }
@@ -11333,7 +11432,8 @@
         "tags": [
           "Contacts"
         ],
-        "summary": "Updates an existing contact.",
+        "summary": "Partially updates a contact. Send only the fields you want to change.",
+        "description": "A field left out keeps its value; a body with no field is a 400. FirstName, PrimaryEmail and\r\nClientId cannot be cleared. The phones and their country codes, JobTitle, Department, TimeZone and\r\nDescription clear with null. SecondaryEmail and TagIds replace their set, and [] clears it; the\r\ncurrent secondary emails are the response's Alias. A different ClientId moves the person: this\r\ncontact is deactivated and a new one created under that client, so the response's Id differs.",
         "operationId": "patch_v1_contacts_contactId",
         "parameters": [
           {
@@ -20360,7 +20460,7 @@
           "Tickets"
         ],
         "summary": "Partially updates a ticket. Send only the fields you want to change.",
-        "description": "Each supplied field is applied exactly as when it is changed in the app, so the same\r\nnotifications and timeline entries are produced.\r\nChanging `clientId` resets the ticket's contact, cc contacts and billing override and\r\nunlinks its assets; supply those fields in the same request to set them to new values.",
+        "description": "Each supplied field is applied exactly as when it is changed in the app, so the same\r\nnotifications and timeline entries are produced.\r\nChanging `clientId` resets the ticket's contact, cc contacts and billing override and\r\nunlinks its assets; supply those fields in the same request to set them to new values.\r\n\n\r\nChanging `clientId` is refused with 409, before anything is changed, when the ticket is\r\nClosed: a client change moves or deactivates its product charges, and the app does not allow it\r\non a Closed ticket either. Reopen the ticket in one request, then change the client in another.\r\n",
         "operationId": "patch_v1_tickets_ticketId",
         "parameters": [
           {
@@ -22478,10 +22578,7 @@
             "$ref": "#/components/schemas/AgentAppListModel"
           },
           "DataContext": {
-            "type": "object",
-            "additionalProperties": false,
-            "nullable": true,
-            "example": null
+            "$ref": "#/components/schemas/PaginationDataContext"
           },
           "Notifications": {
             "type": "array",
@@ -23283,10 +23380,7 @@
             "$ref": "#/components/schemas/AgentPatchListModel"
           },
           "DataContext": {
-            "type": "object",
-            "additionalProperties": false,
-            "nullable": true,
-            "example": null
+            "$ref": "#/components/schemas/PaginationDataContext"
           },
           "Notifications": {
             "type": "array",
@@ -24346,7 +24440,7 @@
           },
           "State": {
             "type": "string",
-            "description": "State / province. Maximum 100 characters.",
+            "description": "State / province. Maximum 100 characters. When `Country` is the United States or Canada it must be the 2-letter\r\ncode (`WA`, `ON`); a full name is accepted and stored as the code. Any other country takes free text.",
             "nullable": true
           },
           "Country": {
@@ -25170,7 +25264,7 @@
           },
           "Alias": {
             "type": "string",
-            "description": "Contact alias."
+            "description": "The contact's secondary email addresses, comma-separated - the web's Aliases; null when there are\r\nnone. Written through `SecondaryEmail` on create and update."
           },
           "MobilePhone": {
             "type": "string",
@@ -26486,7 +26580,7 @@
           },
           "State": {
             "type": "string",
-            "description": "State / province. Maximum 100 characters.",
+            "description": "State / province. Maximum 100 characters. When `Country` is the United States or Canada it must be the 2-letter\r\ncode (`WA`, `ON`); a full name is accepted and stored as the code. Any other country takes free text.",
             "nullable": true
           },
           "Country": {
@@ -36558,7 +36652,7 @@
           },
           "State": {
             "type": "string",
-            "description": "State / province. Maximum 100 characters. Send null to clear it.",
+            "description": "State / province. Maximum 100 characters. Send null to clear it. When the location's country is the United States\r\nor Canada it must be the 2-letter code (`WA`, `ON`); a full name is accepted and stored as the code.",
             "nullable": true
           },
           "Country": {
@@ -36628,12 +36722,6 @@
         "description": "Request body for changing a client's web domain. Send only what should change; an omitted field\r\nkeeps its value."
       },
       "UpdateContactCommand": {
-        "required": [
-          "ClientId",
-          "FirstName",
-          "LastName",
-          "PrimaryEmail"
-        ],
         "type": "object",
         "properties": {
           "TagIds": {
@@ -36646,21 +36734,22 @@
             "nullable": true
           },
           "FirstName": {
-            "minLength": 1,
             "type": "string",
-            "description": "Contact first name. Required. Maximum 150 characters.",
+            "description": "Contact first name. Maximum 150 characters. Omit to keep it; it cannot be cleared.",
+            "nullable": true,
             "example": "Jane"
           },
           "LastName": {
-            "minLength": 1,
             "type": "string",
-            "description": "Contact last name. Required. Maximum 150 characters.",
+            "description": "Contact last name. Maximum 150 characters. Omit to keep it.",
+            "nullable": true,
             "example": "Doe"
           },
           "ClientId": {
             "type": "integer",
-            "description": "Identifier of the client the contact belongs to. Required.",
-            "format": "int64"
+            "description": "Identifier of the client the contact belongs to. Omit to keep it. A different client moves the\r\nperson: this contact is deactivated and a new one is created under that client, so the response's\r\nId differs from the one in the route.",
+            "format": "int64",
+            "nullable": true
           },
           "LocationId": {
             "type": "integer",
@@ -36669,9 +36758,9 @@
             "nullable": true
           },
           "PrimaryEmail": {
-            "minLength": 1,
             "type": "string",
-            "description": "Primary email address. Required. Maximum 200 characters.",
+            "description": "Primary email address. Maximum 200 characters. Omit to keep it; it cannot be cleared.",
+            "nullable": true,
             "example": "jane.doe@contoso.com"
           },
           "SecondaryEmail": {
@@ -36684,39 +36773,47 @@
           },
           "MobilePhone": {
             "type": "string",
-            "description": "Mobile phone number, as dialled within its country, e.g. 021 123 4567 for NZ; an international +64 21 123 4567 is accepted too. A number sent without its leading 0 (21 123 4567) is stored with it. Maximum 20 characters."
+            "description": "Mobile phone number, as dialled within its country, e.g. 021 123 4567 for NZ; an international +64 21 123 4567 is accepted too. A number sent without its leading 0 (21 123 4567) is stored with it. Maximum 20 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "MobilePhoneCountryCode": {
             "type": "string",
-            "description": "Mobile phone ISO 3166-1 alpha-2 region code (e.g. US). Maximum 100 characters."
+            "description": "Mobile phone ISO 3166-1 alpha-2 region code (e.g. US). Maximum 100 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "OfficePhone": {
             "type": "string",
-            "description": "Office phone number, as dialled within its country, e.g. 021 123 4567 for NZ; an international +64 21 123 4567 is accepted too. A number sent without its leading 0 (21 123 4567) is stored with it. Maximum 20 characters."
+            "description": "Office phone number, as dialled within its country, e.g. 021 123 4567 for NZ; an international +64 21 123 4567 is accepted too. A number sent without its leading 0 (21 123 4567) is stored with it. Maximum 20 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "OfficePhoneCountryCode": {
             "type": "string",
-            "description": "Office phone ISO 3166-1 alpha-2 region code (e.g. US). Maximum 25 characters."
+            "description": "Office phone ISO 3166-1 alpha-2 region code (e.g. US). Maximum 25 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "JobTitle": {
             "type": "string",
-            "description": "Contact job title. Maximum 100 characters."
+            "description": "Contact job title. Maximum 100 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "Department": {
             "type": "string",
-            "description": "Contact department. Maximum 150 characters."
+            "description": "Contact department. Maximum 150 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "TimeZone": {
             "type": "string",
-            "description": "IANA time zone identifier for the contact (e.g. America/New_York). Maximum 50 characters."
+            "description": "IANA time zone identifier for the contact (e.g. America/New_York). Maximum 50 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           },
           "Description": {
             "type": "string",
-            "description": "Free-text description / notes for the contact. Maximum 2000 characters."
+            "description": "Free-text description / notes for the contact. Maximum 2000 characters. Send `null` to clear it; omit to keep it.",
+            "nullable": true
           }
         },
         "additionalProperties": false,
-        "description": "Request body for updating an existing contact. `ContactId`, bound from the route,\r\nidentifies the contact. MobilePhone, MobilePhoneCountryCode, OfficePhone, OfficePhoneCountryCode,\r\nJobTitle, Department, TimeZone and Description are replaced as sent: a field left out is cleared.\r\nLocationId and SecondaryEmail left out keep their current values."
+        "description": "Partial update of an existing contact (G.7, G.14). `ContactId`, bound from the route,\r\nidentifies the contact. Every field is optional and a field left out keeps its value; a body with\r\nno field at all is a 400. FirstName, PrimaryEmail and ClientId cannot be cleared: `null`\r\nleaves them alone and a blank is a 400. LastName is replaced by any string sent. MobilePhone,\r\nMobilePhoneCountryCode, OfficePhone, OfficePhoneCountryCode, JobTitle, Department, TimeZone and\r\nDescription clear with `null` (an empty string clears them too). SecondaryEmail and TagIds\r\nreplace their set, and `[]` clears it."
       },
       "UpdateContractCommand": {
         "type": "object",
