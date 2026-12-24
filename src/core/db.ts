@@ -118,6 +118,18 @@ export async function initSchema(db: D1Database): Promise<void> {
       )`,
     ),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_pending_jira_created ON pending_jira (created_at)`),
+    // Huntress webhook incident reports we mirrored (POST /v1/huntress/webhook). Maps
+    // the Huntress report id to the created_tickets ledger key the Jira fan-out used,
+    // so a redelivered "created" is ignored and a later "closed" finds the issue.
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS huntress_reports (
+        report_id  TEXT PRIMARY KEY,
+        halo_id    INTEGER NOT NULL,
+        org_id     TEXT,
+        created_at TEXT NOT NULL,
+        closed_at  TEXT
+      )`,
+    ),
     // Monitoring alerts (POST /v1/alerts -> Gorelo's native POST /v1/alerts/). One row
     // per `dedupe_key` — the stable identity a monitoring source (e.g. an on-prem SQL
     // server) reuses across retries. `status` is our own lifecycle ('open' |
@@ -580,6 +592,51 @@ export async function setCreatedTicketJiraKey(
     .prepare(`UPDATE created_tickets SET jira_issue_key = ? WHERE halo_id = ?`)
     .bind(jiraIssueKey, haloId)
     .run();
+}
+
+// --- Huntress webhook reports ------------------------------------------------
+
+/** A Huntress incident report mirrored via the webhook ingress. */
+export interface HuntressReportRow {
+  report_id: string;
+  halo_id: number;
+  org_id: string | null;
+  created_at: string;
+  closed_at: string | null;
+}
+
+/**
+ * Record a Huntress report. Returns false when the report was already recorded (a
+ * redelivery), so the caller can skip the fan-out without a separate read.
+ */
+export async function putHuntressReport(
+  db: D1Database,
+  row: Omit<HuntressReportRow, "closed_at">,
+): Promise<boolean> {
+  const r = await db
+    .prepare(
+      `INSERT INTO huntress_reports (report_id, halo_id, org_id, created_at) VALUES (?,?,?,?)
+       ON CONFLICT(report_id) DO NOTHING`,
+    )
+    .bind(row.report_id, row.halo_id, row.org_id, row.created_at)
+    .run();
+  return (r.meta?.changes ?? 0) > 0;
+}
+
+export async function getHuntressReport(db: D1Database, reportId: string): Promise<HuntressReportRow | null> {
+  return db
+    .prepare(`SELECT report_id, halo_id, org_id, created_at, closed_at FROM huntress_reports WHERE report_id = ? LIMIT 1`)
+    .bind(reportId)
+    .first<HuntressReportRow>();
+}
+
+/** Mark a report closed. Returns false when it was already closed (a redelivery). */
+export async function closeHuntressReport(db: D1Database, reportId: string, closedAt: string): Promise<boolean> {
+  const r = await db
+    .prepare(`UPDATE huntress_reports SET closed_at = ? WHERE report_id = ? AND closed_at IS NULL`)
+    .bind(closedAt, reportId)
+    .run();
+  return (r.meta?.changes ?? 0) > 0;
 }
 
 // --- Jira fan-out retry queue (co-managed clients) --------------------------

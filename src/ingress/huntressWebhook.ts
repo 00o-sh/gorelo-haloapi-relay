@@ -1,0 +1,365 @@
+import {
+  closeHuntressReport,
+  getCreatedTicket,
+  getHuntressReport,
+  initSchema,
+  putCreatedTicket,
+  putHuntressReport,
+} from "../core/db.js";
+import { emitTicketCreated, emitTicketResolved } from "../core/events.js";
+import { breadcrumb, debug, describeError } from "../core/log.js";
+import type { Env } from "../core/types.js";
+import { assetNum } from "./sync.js";
+
+/**
+ * Huntress webhook ingress — POST /v1/huntress/webhook.
+ *
+ * Huntress's native webhooks (Svix-signed) deliver incident-report events for EVERY
+ * organization in the Huntress account. This handler:
+ *   1. verifies the Svix signature against HUNTRESS_WEBHOOK_SECRET (fail closed),
+ *   2. drops every organization not listed in HUNTRESS_WEBHOOK_ORGS (200, no-op —
+ *      a 2xx so Huntress doesn't keep retrying deliveries we never want),
+ *   3. for a listed organization, emits ticket.created / ticket.resolved on the event
+ *      spine so the Jira egress mirrors it into that client's Jira.
+ *
+ * No Gorelo ticket is created: the event carries an empty goreloId and no number. The
+ * created_tickets ledger still gets a row (keyed by a synthetic id) because that is
+ * where the Jira sink stores the issue key it later closes.
+ *
+ * The raw Huntress field names aren't published in one place, so extraction below is
+ * deliberately tolerant (several candidate keys per field). A delivery whose report id
+ * or organization can't be found is dropped with a breadcrumb naming only the
+ * top-level keys it did carry (never values), so the mapping can be fixed from logs.
+ */
+
+// Svix's replay window: a delivery whose timestamp is further than this from now is
+// rejected even with a valid signature.
+const TOLERANCE_SECONDS = 5 * 60;
+
+const jsonResponse = (status: number, body: unknown): Response =>
+  new Response(`${JSON.stringify(body)}\n`, {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+
+// --- signature (Svix / Standard Webhooks) ----------------------------------
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/** Svix header, accepting both the `svix-*` and Standard Webhooks `webhook-*` names. */
+function svixHeader(request: Request, name: "id" | "timestamp" | "signature"): string {
+  return (request.headers.get(`svix-${name}`) ?? request.headers.get(`webhook-${name}`) ?? "").trim();
+}
+
+/**
+ * Verify a Svix signature: HMAC-SHA256 over `${id}.${timestamp}.${body}` keyed with the
+ * base64 secret after its `whsec_` prefix; the signature header is a space-separated
+ * list of `v1,<base64>` entries, any one of which may match (secret rotation).
+ */
+export async function verifySvix(
+  secret: string,
+  headers: { id: string; timestamp: string; signature: string },
+  body: string,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  const { id, timestamp, signature } = headers;
+  if (!secret || !id || !timestamp || !signature) return false;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(nowSeconds - ts) > TOLERANCE_SECONDS) return false;
+  let keyBytes: Uint8Array;
+  try {
+    keyBytes = base64ToBytes(secret.startsWith("whsec_") ? secret.slice(6) : secret);
+  } catch {
+    return false;
+  }
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${id}.${timestamp}.${body}`));
+  const expected = bytesToBase64(new Uint8Array(mac));
+  return signature
+    .split(" ")
+    .map((s) => s.trim())
+    .filter((s) => s.startsWith("v1,"))
+    .some((s) => constantTimeEqual(s.slice(3), expected));
+}
+
+// --- org filter ---------------------------------------------------------------
+
+/** HUNTRESS_WEBHOOK_ORGS -> Huntress org id (string) → Gorelo client id. */
+export function parseHuntressOrgs(env: Env): Map<string, number> {
+  const out = new Map<string, number>();
+  const raw = (env.HUNTRESS_WEBHOOK_ORGS ?? "").trim();
+  if (!raw) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    breadcrumb("HUNTRESS_WEBHOOK_ORGS is not valid JSON — every Huntress webhook is dropped");
+    return out;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    breadcrumb("HUNTRESS_WEBHOOK_ORGS is not a JSON object — every Huntress webhook is dropped");
+    return out;
+  }
+  for (const [orgId, clientId] of Object.entries(parsed as Record<string, unknown>)) {
+    const n = Number(clientId);
+    if (orgId.trim() && Number.isInteger(n) && n > 0) out.set(orgId.trim(), n);
+  }
+  return out;
+}
+
+// --- payload extraction -------------------------------------------------------
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** First non-empty string/number among `keys` on any of `objs`, as a trimmed string. */
+function pick(objs: readonly (Obj | undefined)[], keys: readonly string[]): string {
+  for (const o of objs) {
+    if (!o) continue;
+    for (const k of keys) {
+      const v = o[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+      if (typeof v === "number" && Number.isFinite(v)) return String(v);
+    }
+  }
+  return "";
+}
+
+/** The normalized incident report a delivery describes. */
+export interface HuntressReport {
+  eventType: string;
+  reportId: string;
+  orgId: string;
+  orgName: string;
+  subject: string;
+  summary: string;
+  severity: string;
+  status: string;
+  affected: string;
+  url: string;
+}
+
+export function extractReport(payload: unknown): HuntressReport {
+  const top = isObj(payload) ? payload : {};
+  const data = isObj(top.data) ? top.data : undefined;
+  const report =
+    (data && isObj(data.incident_report) ? data.incident_report : undefined) ??
+    (isObj(top.incident_report) ? top.incident_report : undefined) ??
+    data;
+  const objs = [report, data, top];
+  const org = objs.map((o) => (o && isObj(o.organization) ? o.organization : undefined));
+  const agent = objs.map((o) => (o && isObj(o.agent) ? o.agent : undefined));
+
+  return {
+    eventType: pick([top], ["type", "event_type", "event"]).toLowerCase(),
+    reportId: pick(objs, ["incident_report_id", "report_id", "id"]),
+    orgId: pick(objs, ["organization_id", "org_id"]) || pick(org, ["id"]),
+    orgName: pick(objs, ["organization_name"]) || pick(org, ["name"]),
+    subject: pick(objs, ["subject", "title", "name"]),
+    summary: pick(objs, ["summary", "body", "description"]),
+    severity: pick(objs, ["severity"]).toLowerCase(),
+    status: pick(objs, ["status"]).toLowerCase(),
+    affected: pick(objs, ["hostname", "affected"]) || pick(agent, ["hostname", "name"]),
+    url: pick(objs, ["url", "report_url", "html_url"]),
+  };
+}
+
+type Action = "create" | "close" | "ignore";
+
+/** Which lifecycle step a delivery is. Event type wins; status is the fallback. */
+export function actionFor(r: HuntressReport): Action {
+  const t = r.eventType;
+  if (/(closed|resolved|dismissed)$/.test(t)) return "close";
+  if (/created$/.test(t)) return "create";
+  if (t) return "ignore"; // a known-but-uninteresting event (e.g. comment_added)
+  if (r.status === "closed" || r.status === "dismissed" || r.status === "resolved") return "close";
+  if (r.status === "sent") return "create";
+  return "ignore";
+}
+
+/** Plain-text body for the mirrored issue (the Jira sink prefixes nothing for these). */
+function describeReport(r: HuntressReport): string {
+  const lines = [
+    r.orgName && `Organization: ${r.orgName}`,
+    r.affected && `Affected: ${r.affected}`,
+    r.severity && `Severity: ${r.severity}`,
+    r.url && `Huntress report: ${r.url}`,
+  ].filter(Boolean) as string[];
+  return [lines.join("\n"), r.summary].filter(Boolean).join("\n\n");
+}
+
+const nowIso = (): string => new Date().toISOString();
+
+// --- handler ------------------------------------------------------------------
+
+export async function handleHuntressWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("method not allowed (POST only)", { status: 405, headers: { allow: "POST" } });
+  }
+  const secret = (env.HUNTRESS_WEBHOOK_SECRET ?? "").trim();
+  if (!secret) {
+    breadcrumb("HUNTRESS webhook rejected: HUNTRESS_WEBHOOK_SECRET not set");
+    return jsonResponse(503, { accepted: false, error: "not configured" });
+  }
+
+  const body = await request.text();
+  const ok = await verifySvix(
+    secret,
+    {
+      id: svixHeader(request, "id"),
+      timestamp: svixHeader(request, "timestamp"),
+      signature: svixHeader(request, "signature"),
+    },
+    body,
+  );
+  if (!ok) {
+    breadcrumb("HUNTRESS webhook rejected: bad or missing signature");
+    return jsonResponse(401, { accepted: false, error: "invalid signature" });
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return jsonResponse(400, { accepted: false, error: "body is not JSON" });
+  }
+  debug(env, `HUNTRESS webhook payload ${body}`);
+
+  const report = extractReport(payload);
+  const action = actionFor(report);
+  if (action === "ignore") {
+    return jsonResponse(200, { accepted: true, ignored: `event ${report.eventType || "unknown"}` });
+  }
+  if (!report.reportId || !report.orgId) {
+    const keys = isObj(payload) ? Object.keys(payload).join(",") : typeof payload;
+    breadcrumb(
+      `HUNTRESS webhook dropped: no ${report.reportId ? "organization" : "report id"} found ` +
+        `(event=${report.eventType || "?"} top-level keys=${keys})`,
+    );
+    return jsonResponse(200, { accepted: true, ignored: "unrecognized payload" });
+  }
+
+  // The filter: anything not explicitly listed goes nowhere.
+  const clientId = parseHuntressOrgs(env).get(report.orgId);
+  if (clientId == null) {
+    debug(env, `HUNTRESS webhook dropped org=${report.orgId} (not in HUNTRESS_WEBHOOK_ORGS)`);
+    return jsonResponse(200, { accepted: true, ignored: "organization not enabled" });
+  }
+
+  try {
+    await initSchema(env.DB);
+    return action === "create"
+      ? await createFromReport(env, ctx, report, clientId)
+      : await closeFromReport(env, ctx, report);
+  } catch (err) {
+    // A 5xx makes Huntress redeliver, which is what we want for a transient D1 error;
+    // the report-id dedup makes the redelivery safe.
+    breadcrumb(`HUNTRESS webhook ${action} failed report=${report.reportId}: ${describeError(err)}`);
+    return jsonResponse(500, { accepted: false, error: "internal error" });
+  }
+}
+
+async function createFromReport(
+  env: Env,
+  ctx: ExecutionContext,
+  report: HuntressReport,
+  clientId: number,
+): Promise<Response> {
+  if (await getHuntressReport(env.DB, report.reportId)) {
+    return jsonResponse(200, { accepted: true, duplicate: true });
+  }
+  // A synthetic ledger key (no Gorelo number exists), same scheme as the Halo
+  // surrogate ids: 48 bits of a random UUID.
+  const haloId = assetNum(crypto.randomUUID()) || Date.now();
+  const subject = report.subject || `Huntress incident ${report.reportId}`;
+  const createdAt = nowIso();
+  const fresh = await putHuntressReport(env.DB, {
+    report_id: report.reportId,
+    halo_id: haloId,
+    org_id: report.orgId,
+    created_at: createdAt,
+  });
+  if (!fresh) return jsonResponse(200, { accepted: true, duplicate: true }); // lost a race to a redelivery
+  await putCreatedTicket(env.DB, {
+    halo_id: haloId,
+    gorelo_id: null,
+    number: null,
+    display_number: null,
+    title: subject,
+    client_id: clientId,
+    contact_id: null,
+    status_id: null,
+    created_at: createdAt,
+  });
+  emitTicketCreated(
+    {
+      type: "ticket.created",
+      goreloId: "",
+      haloId,
+      number: null,
+      displayNumber: null,
+      productKey: "huntress",
+      clientId,
+      locationId: null,
+      contactId: null,
+      deviceAssetIds: [],
+      subject,
+      descriptionText: describeReport(report),
+      timestamp: createdAt,
+    },
+    { env, ctx },
+  );
+  breadcrumb(`HUNTRESS webhook forwarded report=${report.reportId} org=${report.orgId} client=${clientId}`);
+  return jsonResponse(200, { accepted: true, forwarded: true });
+}
+
+async function closeFromReport(env: Env, ctx: ExecutionContext, report: HuntressReport): Promise<Response> {
+  const row = await getHuntressReport(env.DB, report.reportId);
+  if (!row) {
+    // Closed before we ever saw it (e.g. created before the webhook existed).
+    return jsonResponse(200, { accepted: true, ignored: "unknown report" });
+  }
+  if (!(await closeHuntressReport(env.DB, report.reportId, nowIso()))) {
+    return jsonResponse(200, { accepted: true, duplicate: true });
+  }
+  const original = await getCreatedTicket(env.DB, row.halo_id);
+  emitTicketResolved(
+    {
+      type: "ticket.resolved",
+      original: {
+        haloId: row.halo_id,
+        goreloId: null,
+        number: null,
+        displayNumber: null,
+        title: original?.title ?? null,
+        clientId: original?.client_id ?? null,
+        contactId: null,
+      },
+      productKey: "huntress",
+      // No Gorelo ticket, so no Gorelo status: 0 marks "resolved at the source".
+      resolvedStatusId: 0,
+      timestamp: nowIso(),
+    },
+    { env, ctx },
+  );
+  breadcrumb(`HUNTRESS webhook closed report=${report.reportId}`);
+  return jsonResponse(200, { accepted: true, closed: true });
+}

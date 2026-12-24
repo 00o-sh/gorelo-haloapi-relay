@@ -231,6 +231,8 @@ HALO_TOKEN_ENFORCE = "enforce"
 #                                           #   e.g. "ntfy://alerts" | Teams Workflows "workflows://…&sig=…" — comma/space separated
 #   wrangler secret put JIRA_TARGETS        # optional: per-client Jira destinations for the egress Jira fan-out (with ENABLE_JIRA="true")
 #   wrangler secret put ALERT_SHARED_SECRET # `default` source secret for POST /v1/alerts (Bearer / X-Alert-Key)
+#   wrangler secret put HUNTRESS_WEBHOOK_SECRET # Huntress webhook endpoint signing secret ("whsec_…") for POST /v1/huntress/webhook
+#   wrangler secret put HUNTRESS_WEBHOOK_ORGS   # JSON {"<huntress org id>": <gorelo client id>} — only these orgs reach Jira; all others dropped
 #   wrangler secret put ALERT_SECRET_<KEY>  # per-customer source secret (one per ALERT_SOURCES key, paired with ALERT_IPS_<KEY>)
 # Per-product Halo mock OAuth secrets (issue #51) — one client_secret per product,
 # paired with the client_id var above. Easiest: ./scripts/halo-cred.sh <product>

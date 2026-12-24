@@ -1,0 +1,253 @@
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import worker from "../src/index.js";
+import { getCreatedTicket, initSchema } from "../src/core/db.js";
+import { clearSubscribers, registerSubscriber } from "../src/core/events.js";
+import { jiraSubscriber } from "../src/egress/jira/index.js";
+import { actionFor, extractReport, parseHuntressOrgs, verifySvix } from "../src/ingress/huntressWebhook.js";
+
+// Huntress webhook ingress: Svix verification, the org filter (everything not listed is
+// dropped), and the created/closed -> Jira wiring. Jira is MOCKED (as in
+// egress-jira.test.ts); no Gorelo call is expected at all — any one fails the test via
+// the unmocked-fetch throw.
+
+const HOST = "https://t2t.example.com";
+const PATH = "/v1/huntress/webhook";
+const SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+const ORG_ON = "4242";
+const ORG_OFF = "9999";
+const JIRA_HOST = "acme.atlassian.net";
+const JIRA_CLOUD_ID = "acme-cloud-id";
+const TARGETS = JSON.stringify([
+  {
+    clientId: 10,
+    baseUrl: `https://${JIRA_HOST}`,
+    projectKey: "SEC",
+    issueType: "Task",
+    email: "svc@acme.com",
+    apiToken: "tok",
+    resolvedTransition: "Done",
+  },
+]);
+
+const json = (status: number, data: unknown): Response =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+
+let realFetch: typeof fetch;
+let jiraCreates: Array<Record<string, unknown>> = [];
+let jiraComments: string[] = [];
+let jiraTransitions: string[] = [];
+beforeAll(() => {
+  realFetch = globalThis.fetch;
+});
+function installFetch(): void {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const req = new Request(input as RequestInfo, init);
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.host === JIRA_HOST && url.pathname === "/_edge/tenant_info") {
+      return json(200, { cloudId: JIRA_CLOUD_ID });
+    }
+    const base = `/ex/jira/${JIRA_CLOUD_ID}/rest/api/3/issue`;
+    if (url.host === "api.atlassian.com") {
+      if (req.method === "POST" && url.pathname === base) {
+        jiraCreates.push((await req.json()) as Record<string, unknown>);
+        return json(201, { id: "10001", key: "SEC-7" });
+      }
+      if (req.method === "POST" && url.pathname === `${base}/SEC-7/comment`) {
+        jiraComments.push(url.pathname);
+        return json(201, {});
+      }
+      if (req.method === "GET" && url.pathname === `${base}/SEC-7/transitions`) {
+        return json(200, { transitions: [{ id: "31", name: "Done" }] });
+      }
+      if (req.method === "POST" && url.pathname === `${base}/SEC-7/transitions`) {
+        jiraTransitions.push(url.pathname);
+        return new Response(null, { status: 204 });
+      }
+    }
+    throw new Error(`unmocked fetch: ${req.method} ${req.url}`);
+  }) as typeof fetch;
+}
+
+async function sign(body: string, id = `msg_${crypto.randomUUID()}`, ts = Math.floor(Date.now() / 1000)) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    Uint8Array.from(atob(SECRET.slice(6)), (c) => c.charCodeAt(0)),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${id}.${ts}.${body}`)));
+  return { id, ts: String(ts), sig: `v1,${btoa(String.fromCharCode(...mac))}` };
+}
+
+async function post(payload: unknown, opts: { headerPrefix?: string; badSig?: boolean } = {}): Promise<Response> {
+  const body = JSON.stringify(payload);
+  const s = await sign(body);
+  const p = opts.headerPrefix ?? "svix";
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`${HOST}${PATH}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [`${p}-id`]: s.id,
+        [`${p}-timestamp`]: s.ts,
+        [`${p}-signature`]: opts.badSig ? "v1,AAAA" : s.sig,
+      },
+      body,
+    }),
+    env,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+const report = (type: string, org = ORG_ON, id = "rpt-1") => ({
+  type,
+  data: {
+    id,
+    subject: "Ransomware canary tripped",
+    summary: "Huntress detected suspicious activity.",
+    severity: "critical",
+    status: type.endsWith("closed") ? "closed" : "sent",
+    organization: { id: Number(org), name: "Acme" },
+    agent: { hostname: "pc-01" },
+    url: "https://acme.huntress.io/reports/1",
+  },
+});
+
+const saved: Record<string, string | undefined> = {};
+const KEYS = ["ENABLE_JIRA", "JIRA_TARGETS", "HUNTRESS_WEBHOOK_SECRET", "HUNTRESS_WEBHOOK_ORGS"] as const;
+beforeEach(async () => {
+  jiraCreates = [];
+  jiraComments = [];
+  jiraTransitions = [];
+  clearSubscribers();
+  registerSubscriber(jiraSubscriber);
+  installFetch();
+  await initSchema(env.DB);
+  await env.DB.batch([env.DB.prepare(`DELETE FROM huntress_reports`), env.DB.prepare(`DELETE FROM created_tickets`)]);
+  const e = env as Record<string, string | undefined>;
+  for (const k of KEYS) saved[k] = e[k];
+  e.ENABLE_JIRA = "true";
+  e.JIRA_TARGETS = TARGETS;
+  e.HUNTRESS_WEBHOOK_SECRET = SECRET;
+  e.HUNTRESS_WEBHOOK_ORGS = JSON.stringify({ [ORG_ON]: 10 });
+});
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  const e = env as Record<string, string | undefined>;
+  for (const k of KEYS) e[k] = saved[k];
+});
+
+describe("verifySvix", () => {
+  it("accepts Svix's published example signature", async () => {
+    const ok = await verifySvix(
+      SECRET,
+      { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=" },
+      '{"test": 2432232314}',
+      1614265330,
+    );
+    expect(ok).toBe(true);
+  });
+
+  it("rejects a tampered body, a stale timestamp, and a missing header", async () => {
+    const h = { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=" };
+    expect(await verifySvix(SECRET, h, '{"test": 2432232315}', 1614265330)).toBe(false);
+    expect(await verifySvix(SECRET, h, '{"test": 2432232314}', 1614265330 + 600)).toBe(false);
+    expect(await verifySvix(SECRET, { ...h, signature: "" }, '{"test": 2432232314}', 1614265330)).toBe(false);
+  });
+
+  it("accepts any one matching signature in a rotated list", async () => {
+    const h = {
+      id: "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      timestamp: "1614265330",
+      signature: "v1,bm90LWl0 v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+    };
+    expect(await verifySvix(SECRET, h, '{"test": 2432232314}', 1614265330)).toBe(true);
+  });
+});
+
+describe("payload parsing", () => {
+  it("reads nested and flat shapes", () => {
+    const nested = extractReport(report("incident_report.created"));
+    expect(nested).toMatchObject({ reportId: "rpt-1", orgId: ORG_ON, orgName: "Acme", affected: "pc-01", severity: "critical" });
+    const flat = extractReport({ event: "incident_report.closed", incident_report_id: 5, organization_id: "77" });
+    expect(flat).toMatchObject({ reportId: "5", orgId: "77" });
+    expect(actionFor(flat)).toBe("close");
+    expect(actionFor(extractReport({ type: "incident_report.comment_added" }))).toBe("ignore");
+  });
+
+  it("parses the org map and ignores junk entries", () => {
+    const e = { HUNTRESS_WEBHOOK_ORGS: '{"1": 10, "2": "x", "3": -1}' } as never;
+    expect([...parseHuntressOrgs(e)]).toEqual([["1", 10]]);
+    expect(parseHuntressOrgs({ HUNTRESS_WEBHOOK_ORGS: "not json" } as never).size).toBe(0);
+  });
+});
+
+describe("POST /v1/huntress/webhook", () => {
+  it("rejects a bad signature with 401 and forwards nothing", async () => {
+    const res = await post(report("incident_report.created"), { badSig: true });
+    expect(res.status).toBe(401);
+    expect(jiraCreates).toHaveLength(0);
+  });
+
+  it("fails closed with 503 when no secret is configured", async () => {
+    (env as Record<string, string | undefined>).HUNTRESS_WEBHOOK_SECRET = undefined;
+    const res = await post(report("incident_report.created"));
+    expect(res.status).toBe(503);
+  });
+
+  it("drops an organization that isn't listed (200, no Jira, no ledger)", async () => {
+    const res = await post(report("incident_report.created", ORG_OFF));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ignored: "organization not enabled" });
+    expect(jiraCreates).toHaveLength(0);
+    const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM huntress_reports`).first<{ n: number }>();
+    expect(n?.n).toBe(0);
+  });
+
+  it("forwards a listed org's report to Jira, with no Gorelo call", async () => {
+    const res = await post(report("incident_report.created"), { headerPrefix: "webhook" });
+    expect(res.status).toBe(200);
+    expect(jiraCreates).toHaveLength(1);
+    const fields = jiraCreates[0]!.fields as Record<string, unknown>;
+    expect(fields.summary).toBe("Ransomware canary tripped");
+    expect(fields.labels).toEqual(["huntress"]);
+    const row = await env.DB.prepare(`SELECT halo_id FROM huntress_reports WHERE report_id = 'rpt-1'`).first<{ halo_id: number }>();
+    expect((await getCreatedTicket(env.DB, row!.halo_id))?.jira_issue_key).toBe("SEC-7");
+  });
+
+  it("ignores a redelivered create", async () => {
+    await post(report("incident_report.created"));
+    const res = await post(report("incident_report.created"));
+    expect(await res.json()).toMatchObject({ duplicate: true });
+    expect(jiraCreates).toHaveLength(1);
+  });
+
+  it("closes the Jira issue when the report closes, once", async () => {
+    await post(report("incident_report.created"));
+    const res = await post(report("incident_report.closed"));
+    expect(await res.json()).toMatchObject({ closed: true });
+    expect(jiraComments).toHaveLength(1);
+    expect(jiraTransitions).toHaveLength(1);
+    await post(report("incident_report.closed"));
+    expect(jiraComments).toHaveLength(1);
+  });
+
+  it("ignores comment events and closes for reports it never saw", async () => {
+    expect(await (await post(report("incident_report.comment_added"))).json()).toMatchObject({ ignored: expect.any(String) });
+    expect(await (await post(report("incident_report.closed", ORG_ON, "never-seen"))).json()).toMatchObject({
+      ignored: "unknown report",
+    });
+    expect(jiraComments).toHaveLength(0);
+  });
+
+  it("answers 405 to a GET", async () => {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request(`${HOST}${PATH}`), env, ctx);
+    expect(res.status).toBe(405);
+  });
+});
