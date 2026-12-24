@@ -673,6 +673,15 @@ export async function putPendingJira(
  * re-claimed within the same flush run (no same-run retry storm) — the same backoff
  * shape as takeStalePendingTickets.
  */
+/** Whether a Jira "create" for this ledger id is still waiting in the retry queue. */
+export async function hasPendingJiraCreate(db: D1Database, haloId: number): Promise<boolean> {
+  const r = await db
+    .prepare(`SELECT 1 AS x FROM pending_jira WHERE kind = 'create' AND halo_id = ? LIMIT 1`)
+    .bind(haloId)
+    .first<{ x: number }>();
+  return r != null;
+}
+
 export async function takeStalePendingJira(
   db: D1Database,
   cutoffIso: string,

@@ -898,7 +898,7 @@ forwarded; **everything else is dropped** (answered 200 so Huntress doesn't retr
 |---|---|
 | `incident_report.created` / `escalation.created` | creates a Jira issue in the org's mapped client's `JIRA_TARGETS` entry (deduped by family + id) |
 | `incident_report.closed` / `escalation.closed` (also `…resolved`/`…dismissed`) | comments on + transitions that issue (`resolvedTransition`) |
-| anything else (`test.event`, comments, …) | acknowledged (200) and ignored |
+| anything else (`test.event`, `…comment_added`, `platform_action.*`, …) | acknowledged (200) and ignored |
 
 An escalation lists its organizations in `organizations: [{id, name}]`; it is forwarded
 when **any** of them is in `HUNTRESS_WEBHOOK_ORGS` (the first match picks the client).

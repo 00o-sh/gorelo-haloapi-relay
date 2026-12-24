@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/index.js";
 import { getCreatedTicket, initSchema } from "../src/core/db.js";
 import { clearSubscribers, registerSubscriber } from "../src/core/events.js";
-import { jiraSubscriber } from "../src/egress/jira/index.js";
+import { flushPendingJira, jiraSubscriber } from "../src/egress/jira/index.js";
 import { actionFor, extractReport, parseHuntressOrgs, verifySvix } from "../src/ingress/huntressWebhook.js";
 
 // Huntress webhook ingress: Svix verification, the org filter (everything not listed is
@@ -37,6 +37,7 @@ let realFetch: typeof fetch;
 let jiraCreates: Array<Record<string, unknown>> = [];
 let jiraComments: string[] = [];
 let jiraTransitions: string[] = [];
+let jiraDown = false;
 beforeAll(() => {
   realFetch = globalThis.fetch;
 });
@@ -50,6 +51,7 @@ function installFetch(): void {
     const base = `/ex/jira/${JIRA_CLOUD_ID}/rest/api/3/issue`;
     if (url.host === "api.atlassian.com") {
       if (req.method === "POST" && url.pathname === base) {
+        if (jiraDown) return json(503, { errorMessages: ["down"] });
         jiraCreates.push((await req.json()) as Record<string, unknown>);
         return json(201, { id: "10001", key: "SEC-7" });
       }
@@ -124,11 +126,12 @@ beforeEach(async () => {
   jiraCreates = [];
   jiraComments = [];
   jiraTransitions = [];
+  jiraDown = false;
   clearSubscribers();
   registerSubscriber(jiraSubscriber);
   installFetch();
   await initSchema(env.DB);
-  await env.DB.batch([env.DB.prepare(`DELETE FROM huntress_reports`), env.DB.prepare(`DELETE FROM created_tickets`)]);
+  await env.DB.batch([env.DB.prepare(`DELETE FROM huntress_reports`), env.DB.prepare(`DELETE FROM created_tickets`), env.DB.prepare(`DELETE FROM pending_jira`)]);
   const e = env as unknown as Record<string, string | undefined>;
   for (const k of KEYS) saved[k] = e[k];
   e.ENABLE_JIRA = "true";
@@ -186,6 +189,27 @@ const ESCALATION_CLOSED = {
   type: "Microsoft 365 Login",
   updated_at: "2026-12-24 15:54:43 -0600",
 };
+const INCIDENT_CREATED = {
+  account: { id: 37433, name: "MSP" },
+  account_id: 37433,
+  api_url: "https://api.huntress.io/v1/incident_reports/2746321",
+  body: "SIMULATED INCIDENT\n\nUser: user@example.org\nOrganization: Org B\n\nSeverity: Critical\n\nEvidence suggests session token theft.",
+  closed_at: null,
+  created_at: "2026-12-24 16:10:55 -0600",
+  event_type: "incident_report.created",
+  id: 2746321,
+  indicator_counts: { managed_identity: 0, ransomware_canaries: 0 },
+  organization: { id: 468988, name: "Org B" },
+  organization_id: 468988,
+  platform: "microsoft_365",
+  sent_at: "2026-12-24 16:10:56 -0600",
+  severity: "critical",
+  status: "sent",
+  status_updated_at: "2026-12-24 16:10:56 -0600",
+  subject: "SIMULATED - CRITICAL - ISOLATED - Incident on user@example.org (Org B)",
+  summary: null,
+  updated_at: "2026-12-24 16:10:56 -0600",
+};
 const TEST_EVENT = { event_type: "test.event", message: "Hello World" };
 
 describe("payload parsing", () => {
@@ -203,8 +227,34 @@ describe("payload parsing", () => {
     expect(actionFor(extractReport({ ...ESCALATION_CLOSED, event_type: "escalation.created" }))).toBe("create");
   });
 
+  it("reads a real incident_report.created delivery (null summary falls back to body)", () => {
+    const r = extractReport(INCIDENT_CREATED);
+    expect(r).toMatchObject({
+      eventType: "incident_report.created",
+      reportId: "incident_report:2746321",
+      orgs: [{ id: "468988", name: "Org B" }],
+      subject: "SIMULATED - CRITICAL - ISOLATED - Incident on user@example.org (Org B)",
+      severity: "critical",
+    });
+    expect(r.summary).toContain("session token theft");
+    expect(actionFor(r)).toBe("create");
+    const closed = extractReport({ ...INCIDENT_CREATED, event_type: "incident_report.closed", status: "closed" });
+    expect(closed.reportId).toBe(r.reportId);
+    expect(actionFor(closed)).toBe("close");
+  });
+
   it("ignores Huntress's test event", () => {
     expect(actionFor(extractReport(TEST_EVENT))).toBe("ignore");
+    const platformAction = {
+      event_type: "platform_action.created",
+      id: 1602172,
+      organizations: [{ id: 468988, name: "Org B" }],
+      severity: "low",
+      status: "sent",
+      subject: "AD Sync Identity Enablement Failure",
+      type: "AD Sync Identity Enablement",
+    };
+    expect(actionFor(extractReport(platformAction))).toBe("ignore");
   });
 
   it("reads nested and flat incident-report shapes", () => {
@@ -307,6 +357,24 @@ describe("POST /v1/huntress/webhook", () => {
     const res = await post(TEST_EVENT);
     expect(res.status).toBe(200);
     expect(jiraCreates).toHaveLength(0);
+  });
+
+  it("closes after a failed create once the retry lands (close arrives first)", async () => {
+    jiraDown = true;
+    await post(report("incident_report.created"));
+    expect(jiraCreates).toHaveLength(0);
+    // Closed 14s later in the real capture — before any cron retry.
+    await post(report("incident_report.closed"));
+    expect(jiraComments).toHaveLength(0);
+    const kinds = await env.DB.prepare(`SELECT kind FROM pending_jira ORDER BY id`).all<{ kind: string }>();
+    expect(kinds.results.map((r) => r.kind)).toEqual(["create", "close"]);
+    // Jira recovers; the cron drains create then close.
+    jiraDown = false;
+    await env.DB.prepare(`UPDATE pending_jira SET created_at = '2000-01-01T00:00:0' || id || 'Z'`).run();
+    await flushPendingJira(env);
+    expect(jiraCreates).toHaveLength(1);
+    expect(jiraComments).toHaveLength(1);
+    expect(jiraTransitions).toHaveLength(1);
   });
 
   it("answers 405 to a GET", async () => {

@@ -1,6 +1,7 @@
 import { notify } from "@ambersecurityinc/notifly";
 import {
   getCreatedTicket,
+  hasPendingJiraCreate,
   putPendingJira,
   setCreatedTicketJiraKey,
   takeStalePendingJira,
@@ -136,8 +137,24 @@ async function resolveAndClose(
 ): Promise<void> {
   const original = await getCreatedTicket(env.DB, haloId);
   const issueKey = original?.jira_issue_key;
-  if (!issueKey) return; // never mirrored -> nothing to close
-  await fanOutJiraClose(env, clientId, target, issueKey);
+  if (issueKey) {
+    await fanOutJiraClose(env, clientId, target, issueKey);
+    return;
+  }
+  // The create failed and is still queued (a resolution can land seconds after the
+  // create, e.g. a Huntress report closed right away). Queue the close behind it, keyed
+  // by the ledger id: the flush runs oldest-first, so the create lands first and the
+  // close then reads the key it stored. Otherwise the ticket was never mirrored.
+  if (await hasPendingJiraCreate(env.DB, haloId)) {
+    await putPendingJira(env.DB, {
+      kind: "close",
+      clientId,
+      haloId,
+      payload: JSON.stringify({ haloId }),
+      createdAt: nowIso(),
+    });
+    breadcrumb(`JIRA close deferred behind a queued create (halo_id=${haloId} client=${clientId})`);
+  }
 }
 
 /** The egress subscriber registered with the event spine (see index.ts). */
@@ -194,7 +211,13 @@ export async function flushPendingJira(env: Env, limit = JIRA_FLUSH_LIMIT): Prom
         if (row.halo_id != null) await setCreatedTicketJiraKey(env.DB, row.halo_id, key);
         breadcrumb(`JIRA flush created issue ${key} (client=${row.client_id} halo_id=${row.halo_id})`);
       } else {
-        const { issueKey } = JSON.parse(row.payload) as { issueKey: string };
+        const parsed = JSON.parse(row.payload) as { issueKey?: string; haloId?: number };
+        // A deferred close carries only the ledger id; its create should have landed by
+        // now. If not, throw so it retries (and dead-letters with the create if that fails).
+        const issueKey =
+          parsed.issueKey ??
+          (parsed.haloId != null ? (await getCreatedTicket(env.DB, parsed.haloId))?.jira_issue_key : null);
+        if (!issueKey) throw new Error(`no Jira issue yet for halo_id=${parsed.haloId ?? "?"}`);
         const client = new JiraClient(target);
         await client.addComment(issueKey, JIRA_RESOLVE_COMMENT);
         if (target.resolvedTransition) await client.transitionTo(issueKey, target.resolvedTransition);

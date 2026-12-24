@@ -217,8 +217,13 @@ export function extractReport(payload: unknown): HuntressReport {
 type Action = "create" | "close" | "ignore";
 
 /** Which lifecycle step a delivery is. Event type wins; status is the fallback. */
+// Event families that are forwarded. Others Huntress sends (platform_action.*,
+// account notices, test.event, …) are acknowledged and ignored.
+const FORWARDED_FAMILIES = new Set(["incident_report", "escalation"]);
+
 export function actionFor(r: HuntressReport): Action {
   const t = r.eventType;
+  if (t.includes(".") && !FORWARDED_FAMILIES.has(t.slice(0, t.lastIndexOf(".")))) return "ignore";
   if (/(closed|resolved|dismissed)$/.test(t)) return "close";
   if (/created$/.test(t)) return "create";
   if (t) return "ignore"; // a known-but-uninteresting event (e.g. comment_added)
