@@ -327,7 +327,7 @@ Configure Tier2 as a **HaloPSA — Cloud Hosted** integration:
 
 1. **Integration type:** HaloPSA / HaloITSM (Cloud Hosted).
 2. **Resource Server *and* Authorization Server:** both = your Worker host
-   (e.g. `https://tier2tickets-relay.<subdomain>.workers.dev`).
+   (`https://haloapi.salientmsp.com` — the only public hostname; workers.dev is off).
 3. **API key:** the `tenant+client_id:client_secret` credential. Credentials are
    **per product** (issue #51): if you set that product's `client_id`/`client_secret`
    pair (tier2 → `HALO_CLIENT_ID`/`HALO_CLIENT_SECRET`), the token endpoint validates
@@ -914,7 +914,7 @@ signature is a 401; an unset secret is a 503 (fail closed).
 **Setup**
 
 1. Huntress → Integrations → Add an Integration → Webhooks: URL
-   `https://<worker>/v1/huntress/webhook`, subscribed to Incident Reports and/or
+   `https://haloapi.salientmsp.com/v1/huntress/webhook`, subscribed to Incident Reports and/or
    Escalations.
 2. Copy the endpoint's signing secret (⋯ → View Signing Secret):
    `wrangler secret put HUNTRESS_WEBHOOK_SECRET`

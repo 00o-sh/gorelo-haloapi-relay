@@ -3,6 +3,14 @@ main = "src/index.ts"
 compatibility_date = "2024-11-27"
 compatibility_flags = ["nodejs_compat"]
 
+# Served ONLY on the custom domain. Declared here (not just in the dashboard) so every
+# deploy keeps it; workers.dev and per-version preview URLs are off so the relay has a
+# single public hostname. Halo clients and the Huntress webhook point at:
+#   https://haloapi.salientmsp.com  (Huntress webhook: /v1/huntress/webhook)
+routes = [{ pattern = "haloapi.salientmsp.com", custom_domain = true }]
+workers_dev = false
+preview_urls = false
+
 # Workers Logs: capture console.log/console.warn in the dashboard for debugging.
 # Source-level logging is silent by default — only non-PII breadcrumbs are emitted;
 # full request/response bodies require DEBUG_LOGS=true (see src/log.ts).
@@ -291,6 +299,12 @@ name = "tier2tickets-relay-staging"
 # which is deliberate — without it, `--env staging` would publish into whichever tenant
 # you are currently logged into, i.e. production.
 account_id = "c6452865d04ed5bd485084005c60cb02"
+# Staging has no custom domain, so it stays on workers.dev. Stated explicitly because
+# these are inherited from the top level: without `routes = []` a staging deploy would
+# claim haloapi.salientmsp.com away from production.
+routes = []
+workers_dev = true
+preview_urls = false
 
 [env.staging.observability.logs]
 enabled = true
