@@ -143,12 +143,22 @@ function pick(objs: readonly (Obj | undefined)[], keys: readonly string[]): stri
   return "";
 }
 
-/** The normalized incident report a delivery describes. */
+/**
+ * The normalized report a delivery describes. Covers both Huntress families seen on the
+ * wire: incident reports (`incident_report.*`) and escalations (`escalation.*`). A real
+ * escalation delivery is flat:
+ *   { "event_type": "escalation.closed", "id": 1554932, "type": "Microsoft 365 Login",
+ *     "subject": "…", "severity": "high", "status": "resolved",
+ *     "organizations": [{ "id": 638049, "name": "…" }], "account": { … }, … }
+ * Note `type` there is the CATEGORY, not the event — the event is `event_type`.
+ */
 export interface HuntressReport {
   eventType: string;
+  /** `<family>:<id>` (e.g. "escalation:1554932") so the two families' ids never collide. */
   reportId: string;
-  orgId: string;
-  orgName: string;
+  /** Every organization the report names, in payload order, with names where given. */
+  orgs: Array<{ id: string; name: string }>;
+  category: string;
   subject: string;
   summary: string;
   severity: string;
@@ -165,20 +175,42 @@ export function extractReport(payload: unknown): HuntressReport {
     (isObj(top.incident_report) ? top.incident_report : undefined) ??
     data;
   const objs = [report, data, top];
-  const org = objs.map((o) => (o && isObj(o.organization) ? o.organization : undefined));
   const agent = objs.map((o) => (o && isObj(o.agent) ? o.agent : undefined));
 
+  // `event_type` is the event; `type` is only an event when it looks like one
+  // ("incident_report.created") — on escalations it's the category ("Microsoft 365 Login").
+  const rawType = pick([top], ["type"]);
+  const typeIsEvent = /^[a-z_]+\.[a-z_]+$/i.test(rawType);
+  const eventType = (pick([top], ["event_type", "event"]) || (typeIsEvent ? rawType : "")).toLowerCase();
+  const family = eventType.includes(".") ? eventType.slice(0, eventType.lastIndexOf(".")) : "";
+
+  // Organizations: a list (`organizations: [{id,name}]`, escalations), a single object
+  // (`organization: {id,name}`), or flat `organization_id`/`organization_name`.
+  const orgs: Array<{ id: string; name: string }> = [];
+  const addOrg = (id: string, name: string): void => {
+    if (id && !orgs.some((o) => o.id === id)) orgs.push({ id, name });
+  };
+  for (const o of objs) {
+    if (!o) continue;
+    if (Array.isArray(o.organizations)) {
+      for (const x of o.organizations) if (isObj(x)) addOrg(pick([x], ["id"]), pick([x], ["name"]));
+    }
+    if (isObj(o.organization)) addOrg(pick([o.organization], ["id"]), pick([o.organization], ["name"]));
+    addOrg(pick([o], ["organization_id", "org_id"]), pick([o], ["organization_name"]));
+  }
+
+  const id = pick(objs, ["incident_report_id", "report_id", "id"]);
   return {
-    eventType: pick([top], ["type", "event_type", "event"]).toLowerCase(),
-    reportId: pick(objs, ["incident_report_id", "report_id", "id"]),
-    orgId: pick(objs, ["organization_id", "org_id"]) || pick(org, ["id"]),
-    orgName: pick(objs, ["organization_name"]) || pick(org, ["name"]),
+    eventType,
+    reportId: id ? (family ? `${family}:${id}` : id) : "",
+    orgs,
+    category: typeIsEvent ? "" : rawType,
     subject: pick(objs, ["subject", "title", "name"]),
     summary: pick(objs, ["summary", "body", "description"]),
     severity: pick(objs, ["severity"]).toLowerCase(),
     status: pick(objs, ["status"]).toLowerCase(),
     affected: pick(objs, ["hostname", "affected"]) || pick(agent, ["hostname", "name"]),
-    url: pick(objs, ["url", "report_url", "html_url"]),
+    url: pick(objs, ["url", "report_url", "html_url", "api_url"]),
   };
 }
 
@@ -197,11 +229,13 @@ export function actionFor(r: HuntressReport): Action {
 
 /** Plain-text body for the mirrored issue (the Jira sink prefixes nothing for these). */
 function describeReport(r: HuntressReport): string {
+  const orgNames = r.orgs.map((o) => o.name).filter(Boolean).join(", ");
   const lines = [
-    r.orgName && `Organization: ${r.orgName}`,
+    orgNames && `Organization: ${orgNames}`,
+    r.category && `Type: ${r.category}`,
     r.affected && `Affected: ${r.affected}`,
     r.severity && `Severity: ${r.severity}`,
-    r.url && `Huntress report: ${r.url}`,
+    r.url && `Huntress: ${r.url}`,
   ].filter(Boolean) as string[];
   return [lines.join("\n"), r.summary].filter(Boolean).join("\n\n");
 }
@@ -248,7 +282,7 @@ export async function handleHuntressWebhook(request: Request, env: Env, ctx: Exe
   if (action === "ignore") {
     return jsonResponse(200, { accepted: true, ignored: `event ${report.eventType || "unknown"}` });
   }
-  if (!report.reportId || !report.orgId) {
+  if (!report.reportId || report.orgs.length === 0) {
     const keys = isObj(payload) ? Object.keys(payload).join(",") : typeof payload;
     breadcrumb(
       `HUNTRESS webhook dropped: no ${report.reportId ? "organization" : "report id"} found ` +
@@ -258,16 +292,19 @@ export async function handleHuntressWebhook(request: Request, env: Env, ctx: Exe
   }
 
   // The filter: anything not explicitly listed goes nowhere.
-  const clientId = parseHuntressOrgs(env).get(report.orgId);
-  if (clientId == null) {
-    debug(env, `HUNTRESS webhook dropped org=${report.orgId} (not in HUNTRESS_WEBHOOK_ORGS)`);
+  // A report can name several organizations; the first one listed in the map wins.
+  const enabled = parseHuntressOrgs(env);
+  const match = report.orgs.find((o) => enabled.has(o.id));
+  const clientId = match ? enabled.get(match.id) : undefined;
+  if (!match || clientId == null) {
+    debug(env, `HUNTRESS webhook dropped orgs=${report.orgs.map((o) => o.id).join(",")} (not in HUNTRESS_WEBHOOK_ORGS)`);
     return jsonResponse(200, { accepted: true, ignored: "organization not enabled" });
   }
 
   try {
     await initSchema(env.DB);
     return action === "create"
-      ? await createFromReport(env, ctx, report, clientId)
+      ? await createFromReport(env, ctx, report, match.id, clientId)
       : await closeFromReport(env, ctx, report);
   } catch (err) {
     // A 5xx makes Huntress redeliver, which is what we want for a transient D1 error;
@@ -281,6 +318,7 @@ async function createFromReport(
   env: Env,
   ctx: ExecutionContext,
   report: HuntressReport,
+  orgId: string,
   clientId: number,
 ): Promise<Response> {
   if (await getHuntressReport(env.DB, report.reportId)) {
@@ -294,7 +332,7 @@ async function createFromReport(
   const fresh = await putHuntressReport(env.DB, {
     report_id: report.reportId,
     halo_id: haloId,
-    org_id: report.orgId,
+    org_id: orgId,
     created_at: createdAt,
   });
   if (!fresh) return jsonResponse(200, { accepted: true, duplicate: true }); // lost a race to a redelivery
@@ -327,7 +365,7 @@ async function createFromReport(
     },
     { env, ctx },
   );
-  breadcrumb(`HUNTRESS webhook forwarded report=${report.reportId} org=${report.orgId} client=${clientId}`);
+  breadcrumb(`HUNTRESS webhook forwarded report=${report.reportId} org=${orgId} client=${clientId}`);
   return jsonResponse(200, { accepted: true, forwarded: true });
 }
 

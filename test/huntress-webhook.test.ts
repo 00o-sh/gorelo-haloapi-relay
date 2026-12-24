@@ -170,12 +170,53 @@ describe("verifySvix", () => {
   });
 });
 
+// Real deliveries captured from Huntress (2026-12-24), names replaced.
+const ESCALATION_CLOSED = {
+  account: { id: 37433, name: "MSP" },
+  api_url: "https://api.huntress.io/v1/escalations/1554932",
+  created_at: "2026-12-16 13:22:27 -0600",
+  event_type: "escalation.closed",
+  id: 1554932,
+  organizations: [{ id: 638049, name: "Org A" }],
+  resolved_at: "2026-12-24 15:54:43 -0600",
+  severity: "high",
+  status: "resolved",
+  subject: "Unexpected Country - Spain",
+  total_organizations_impacted: 1,
+  type: "Microsoft 365 Login",
+  updated_at: "2026-12-24 15:54:43 -0600",
+};
+const TEST_EVENT = { event_type: "test.event", message: "Hello World" };
+
 describe("payload parsing", () => {
-  it("reads nested and flat shapes", () => {
+  it("reads a real escalation delivery (event_type wins over type; organizations list)", () => {
+    const r = extractReport(ESCALATION_CLOSED);
+    expect(r).toMatchObject({
+      eventType: "escalation.closed",
+      reportId: "escalation:1554932",
+      orgs: [{ id: "638049", name: "Org A" }],
+      category: "Microsoft 365 Login",
+      subject: "Unexpected Country - Spain",
+      severity: "high",
+    });
+    expect(actionFor(r)).toBe("close");
+    expect(actionFor(extractReport({ ...ESCALATION_CLOSED, event_type: "escalation.created" }))).toBe("create");
+  });
+
+  it("ignores Huntress's test event", () => {
+    expect(actionFor(extractReport(TEST_EVENT))).toBe("ignore");
+  });
+
+  it("reads nested and flat incident-report shapes", () => {
     const nested = extractReport(report("incident_report.created"));
-    expect(nested).toMatchObject({ reportId: "rpt-1", orgId: ORG_ON, orgName: "Acme", affected: "pc-01", severity: "critical" });
+    expect(nested).toMatchObject({
+      reportId: "incident_report:rpt-1",
+      orgs: [{ id: ORG_ON, name: "Acme" }],
+      affected: "pc-01",
+      severity: "critical",
+    });
     const flat = extractReport({ event: "incident_report.closed", incident_report_id: 5, organization_id: "77" });
-    expect(flat).toMatchObject({ reportId: "5", orgId: "77" });
+    expect(flat).toMatchObject({ reportId: "incident_report:5", orgs: [{ id: "77", name: "" }] });
     expect(actionFor(flat)).toBe("close");
     expect(actionFor(extractReport({ type: "incident_report.comment_added" }))).toBe("ignore");
   });
@@ -216,7 +257,7 @@ describe("POST /v1/huntress/webhook", () => {
     const fields = jiraCreates[0]!.fields as Record<string, unknown>;
     expect(fields.summary).toBe("Ransomware canary tripped");
     expect(fields.labels).toEqual(["huntress"]);
-    const row = await env.DB.prepare(`SELECT halo_id FROM huntress_reports WHERE report_id = 'rpt-1'`).first<{ halo_id: number }>();
+    const row = await env.DB.prepare(`SELECT halo_id FROM huntress_reports WHERE report_id = 'incident_report:rpt-1'`).first<{ halo_id: number }>();
     expect((await getCreatedTicket(env.DB, row!.halo_id))?.jira_issue_key).toBe("SEC-7");
   });
 
@@ -243,6 +284,29 @@ describe("POST /v1/huntress/webhook", () => {
       ignored: "unknown report",
     });
     expect(jiraComments).toHaveLength(0);
+  });
+
+  it("forwards and closes a real escalation for a listed org, drops it for others", async () => {
+    const created = { ...ESCALATION_CLOSED, event_type: "escalation.created", status: "open" };
+    // Not listed -> dropped.
+    expect(await (await post(created)).json()).toMatchObject({ ignored: "organization not enabled" });
+    expect(jiraCreates).toHaveLength(0);
+    // Listed (second org on a multi-org escalation still matches) -> forwarded.
+    (env as unknown as Record<string, string | undefined>).HUNTRESS_WEBHOOK_ORGS = JSON.stringify({ "638049": 10 });
+    const multi = { ...created, organizations: [{ id: 1, name: "Other" }, ...ESCALATION_CLOSED.organizations] };
+    expect(await (await post(multi)).json()).toMatchObject({ forwarded: true });
+    expect(jiraCreates).toHaveLength(1);
+    const fields = jiraCreates[0]!.fields as Record<string, unknown>;
+    expect(fields.summary).toBe("Unexpected Country - Spain");
+    expect(JSON.stringify(fields.description)).toContain("Microsoft 365 Login");
+    expect(await (await post(ESCALATION_CLOSED)).json()).toMatchObject({ closed: true });
+    expect(jiraTransitions).toHaveLength(1);
+  });
+
+  it("acknowledges Huntress's test event without forwarding", async () => {
+    const res = await post(TEST_EVENT);
+    expect(res.status).toBe(200);
+    expect(jiraCreates).toHaveLength(0);
   });
 
   it("answers 405 to a GET", async () => {

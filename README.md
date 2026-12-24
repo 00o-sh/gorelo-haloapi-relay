@@ -896,9 +896,14 @@ forwarded; **everything else is dropped** (answered 200 so Huntress doesn't retr
 
 | Event | What the relay does |
 |---|---|
-| `incident_report.created` | creates a Jira issue in the org's mapped client's `JIRA_TARGETS` entry (deduped by report id) |
-| `incident_report.closed` | comments on + transitions that issue (`resolvedTransition`) |
-| anything else (comments, escalations, …) | ignored |
+| `incident_report.created` / `escalation.created` | creates a Jira issue in the org's mapped client's `JIRA_TARGETS` entry (deduped by family + id) |
+| `incident_report.closed` / `escalation.closed` (also `…resolved`/`…dismissed`) | comments on + transitions that issue (`resolvedTransition`) |
+| anything else (`test.event`, comments, …) | acknowledged (200) and ignored |
+
+An escalation lists its organizations in `organizations: [{id, name}]`; it is forwarded
+when **any** of them is in `HUNTRESS_WEBHOOK_ORGS` (the first match picks the client).
+Note `type` on an escalation is its category (e.g. "Microsoft 365 Login") — the event
+is `event_type`.
 
 Deliveries are verified with the Svix / Standard Webhooks scheme (`svix-*` or
 `webhook-*` headers, HMAC-SHA256 over the raw body, 5-minute replay window). A bad
@@ -907,7 +912,8 @@ signature is a 401; an unset secret is a 503 (fail closed).
 **Setup**
 
 1. Huntress → Integrations → Add an Integration → Webhooks: URL
-   `https://<worker>/v1/huntress/webhook`, subscribe to Incident Reports only.
+   `https://<worker>/v1/huntress/webhook`, subscribed to Incident Reports and/or
+   Escalations.
 2. Copy the endpoint's signing secret (⋯ → View Signing Secret):
    `wrangler secret put HUNTRESS_WEBHOOK_SECRET`
 3. Map the Huntress organization to the Gorelo client whose Jira should receive it:
@@ -917,7 +923,8 @@ signature is a 401; an unset secret is a 503 (fail closed).
    nothing reaches Jira.
 
 Huntress doesn't publish one fixed payload schema, so field extraction accepts several
-key spellings (e.g. `data.organization.id` or `organization_id`). A delivery whose
+key spellings (e.g. `organizations[].id`, `data.organization.id` or `organization_id`),
+checked against real escalation deliveries. A delivery whose
 report id or organization can't be found is dropped with a log line naming only its
 top-level keys; set `DEBUG_LOGS="true"` to log full payloads while tuning.
 
