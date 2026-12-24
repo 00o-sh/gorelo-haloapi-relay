@@ -129,7 +129,7 @@ beforeEach(async () => {
   installFetch();
   await initSchema(env.DB);
   await env.DB.batch([env.DB.prepare(`DELETE FROM huntress_reports`), env.DB.prepare(`DELETE FROM created_tickets`)]);
-  const e = env as Record<string, string | undefined>;
+  const e = env as unknown as Record<string, string | undefined>;
   for (const k of KEYS) saved[k] = e[k];
   e.ENABLE_JIRA = "true";
   e.JIRA_TARGETS = TARGETS;
@@ -138,7 +138,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   globalThis.fetch = realFetch;
-  const e = env as Record<string, string | undefined>;
+  const e = env as unknown as Record<string, string | undefined>;
   for (const k of KEYS) e[k] = saved[k];
 });
 
@@ -195,7 +195,7 @@ describe("POST /v1/huntress/webhook", () => {
   });
 
   it("fails closed with 503 when no secret is configured", async () => {
-    (env as Record<string, string | undefined>).HUNTRESS_WEBHOOK_SECRET = undefined;
+    (env as unknown as Record<string, string | undefined>).HUNTRESS_WEBHOOK_SECRET = undefined;
     const res = await post(report("incident_report.created"));
     expect(res.status).toBe(503);
   });
