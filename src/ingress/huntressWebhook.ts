@@ -1,4 +1,5 @@
 import {
+  claimHuntressDelivery,
   closeHuntressReport,
   getCreatedTicket,
   getHuntressReport,
@@ -6,7 +7,7 @@ import {
   putCreatedTicket,
   putHuntressReport,
 } from "../core/db.js";
-import { emitTicketCreated, emitTicketResolved } from "../core/events.js";
+import { emitTicketCommented, emitTicketCreated, emitTicketResolved } from "../core/events.js";
 import { breadcrumb, debug, describeError } from "../core/log.js";
 import type { Env } from "../core/types.js";
 import { assetNum } from "./sync.js";
@@ -165,6 +166,8 @@ export interface HuntressReport {
   status: string;
   affected: string;
   url: string;
+  /** The comment text on a `…comment_added` event. */
+  comment: string;
 }
 
 export function extractReport(payload: unknown): HuntressReport {
@@ -211,10 +214,11 @@ export function extractReport(payload: unknown): HuntressReport {
     status: pick(objs, ["status"]).toLowerCase(),
     affected: pick(objs, ["hostname", "affected"]) || pick(agent, ["hostname", "name"]),
     url: pick(objs, ["url", "report_url", "html_url", "api_url"]),
+    comment: pick(objs, ["comment"]),
   };
 }
 
-type Action = "create" | "close" | "ignore";
+type Action = "create" | "close" | "comment" | "ignore";
 
 /** Which lifecycle step a delivery is. Event type wins; status is the fallback. */
 // Event families that are forwarded. Others Huntress sends (platform_action.*,
@@ -226,6 +230,7 @@ export function actionFor(r: HuntressReport): Action {
   if (t.includes(".") && !FORWARDED_FAMILIES.has(t.slice(0, t.lastIndexOf(".")))) return "ignore";
   if (/(closed|resolved|dismissed)$/.test(t)) return "close";
   if (/created$/.test(t)) return "create";
+  if (/comment_added$/.test(t)) return "comment";
   if (t) return "ignore"; // a known-but-uninteresting event (e.g. comment_added)
   if (r.status === "closed" || r.status === "dismissed" || r.status === "resolved") return "close";
   if (r.status === "sent") return "create";
@@ -283,6 +288,44 @@ export async function handleHuntressWebhook(request: Request, env: Env, ctx: Exe
   debug(env, `HUNTRESS webhook payload ${body}`);
 
   const report = extractReport(payload);
+
+  // Huntress's "Send test event" names no organization, so it goes to every enabled
+  // one (normally just the one) — the point is to see a delivery land in Jira. Keyed
+  // by the Svix message id so a redelivery doesn't open a second issue.
+  if (report.eventType === "test.event") {
+    const enabled = [...parseHuntressOrgs(env)];
+    if (enabled.length === 0) return jsonResponse(200, { accepted: true, ignored: "no organizations enabled" });
+    const msgId = svixHeader(request, "id");
+    const message = isObj(payload) && typeof payload.message === "string" ? payload.message : "";
+    try {
+      await initSchema(env.DB);
+      for (const [orgId, clientId] of enabled) {
+        await createFromReport(
+          env,
+          ctx,
+          {
+            ...report,
+            reportId: `test:${msgId}:${orgId}`,
+            subject: "Huntress webhook test",
+            summary: [
+              "Test event sent from Huntress (Integrations → Webhooks). It confirms Huntress → relay → Jira works.",
+              message && `Message: ${message}`,
+              "Safe to close or delete.",
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+          },
+          orgId,
+          clientId,
+        );
+      }
+    } catch (err) {
+      breadcrumb(`HUNTRESS webhook test event failed: ${describeError(err)}`);
+      return jsonResponse(500, { accepted: false, error: "internal error" });
+    }
+    return jsonResponse(200, { accepted: true, forwarded: true, test: true });
+  }
+
   const action = actionFor(report);
   if (action === "ignore") {
     return jsonResponse(200, { accepted: true, ignored: `event ${report.eventType || "unknown"}` });
@@ -308,9 +351,9 @@ export async function handleHuntressWebhook(request: Request, env: Env, ctx: Exe
 
   try {
     await initSchema(env.DB);
-    return action === "create"
-      ? await createFromReport(env, ctx, report, match.id, clientId)
-      : await closeFromReport(env, ctx, report);
+    if (action === "create") return await createFromReport(env, ctx, report, match.id, clientId);
+    if (action === "comment") return await commentFromReport(env, ctx, report, svixHeader(request, "id"));
+    return await closeFromReport(env, ctx, report);
   } catch (err) {
     // A 5xx makes Huntress redeliver, which is what we want for a transient D1 error;
     // the report-id dedup makes the redelivery safe.
@@ -405,4 +448,40 @@ async function closeFromReport(env: Env, ctx: ExecutionContext, report: Huntress
   );
   breadcrumb(`HUNTRESS webhook closed report=${report.reportId}`);
   return jsonResponse(200, { accepted: true, closed: true });
+}
+
+async function commentFromReport(
+  env: Env,
+  ctx: ExecutionContext,
+  report: HuntressReport,
+  msgId: string,
+): Promise<Response> {
+  if (!report.comment) return jsonResponse(200, { accepted: true, ignored: "empty comment" });
+  const row = await getHuntressReport(env.DB, report.reportId);
+  if (!row) return jsonResponse(200, { accepted: true, ignored: "unknown report" });
+  // A comment has no id of its own; the Svix message id is what Huntress reuses on retry.
+  if (!(await claimHuntressDelivery(env.DB, msgId, nowIso()))) {
+    return jsonResponse(200, { accepted: true, duplicate: true });
+  }
+  const original = await getCreatedTicket(env.DB, row.halo_id);
+  emitTicketCommented(
+    {
+      type: "ticket.commented",
+      original: {
+        haloId: row.halo_id,
+        goreloId: null,
+        number: null,
+        displayNumber: null,
+        title: original?.title ?? null,
+        clientId: original?.client_id ?? null,
+        contactId: null,
+      },
+      productKey: "huntress",
+      text: `Huntress comment:\n\n${report.comment}`,
+      timestamp: nowIso(),
+    },
+    { env, ctx },
+  );
+  breadcrumb(`HUNTRESS webhook comment forwarded report=${report.reportId}`);
+  return jsonResponse(200, { accepted: true, commented: true });
 }

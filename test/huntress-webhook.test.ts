@@ -38,6 +38,7 @@ let jiraCreates: Array<Record<string, unknown>> = [];
 let jiraComments: string[] = [];
 let jiraTransitions: string[] = [];
 let jiraDown = false;
+let jiraCommentBodies: string[] = [];
 beforeAll(() => {
   realFetch = globalThis.fetch;
 });
@@ -57,6 +58,7 @@ function installFetch(): void {
       }
       if (req.method === "POST" && url.pathname === `${base}/SEC-7/comment`) {
         jiraComments.push(url.pathname);
+        jiraCommentBodies.push(JSON.stringify(await req.json()));
         return json(201, {});
       }
       if (req.method === "GET" && url.pathname === `${base}/SEC-7/transitions`) {
@@ -127,11 +129,12 @@ beforeEach(async () => {
   jiraComments = [];
   jiraTransitions = [];
   jiraDown = false;
+  jiraCommentBodies = [];
   clearSubscribers();
   registerSubscriber(jiraSubscriber);
   installFetch();
   await initSchema(env.DB);
-  await env.DB.batch([env.DB.prepare(`DELETE FROM huntress_reports`), env.DB.prepare(`DELETE FROM created_tickets`), env.DB.prepare(`DELETE FROM pending_jira`)]);
+  await env.DB.batch([env.DB.prepare(`DELETE FROM huntress_reports`), env.DB.prepare(`DELETE FROM created_tickets`), env.DB.prepare(`DELETE FROM pending_jira`), env.DB.prepare(`DELETE FROM huntress_deliveries`)]);
   const e = env as unknown as Record<string, string | undefined>;
   for (const k of KEYS) saved[k] = e[k];
   e.ENABLE_JIRA = "true";
@@ -268,7 +271,7 @@ describe("payload parsing", () => {
     const flat = extractReport({ event: "incident_report.closed", incident_report_id: 5, organization_id: "77" });
     expect(flat).toMatchObject({ reportId: "incident_report:5", orgs: [{ id: "77", name: "" }] });
     expect(actionFor(flat)).toBe("close");
-    expect(actionFor(extractReport({ type: "incident_report.comment_added" }))).toBe("ignore");
+    expect(actionFor(extractReport({ type: "incident_report.comment_added" }))).toBe("comment");
   });
 
   it("parses the org map and ignores junk entries", () => {
@@ -328,7 +331,7 @@ describe("POST /v1/huntress/webhook", () => {
     expect(jiraComments).toHaveLength(1);
   });
 
-  it("ignores comment events and closes for reports it never saw", async () => {
+  it("ignores empty comments and closes for reports it never saw", async () => {
     expect(await (await post(report("incident_report.comment_added"))).json()).toMatchObject({ ignored: expect.any(String) });
     expect(await (await post(report("incident_report.closed", ORG_ON, "never-seen"))).json()).toMatchObject({
       ignored: "unknown report",
@@ -353,9 +356,35 @@ describe("POST /v1/huntress/webhook", () => {
     expect(jiraTransitions).toHaveLength(1);
   });
 
-  it("acknowledges Huntress's test event without forwarding", async () => {
-    const res = await post(TEST_EVENT);
-    expect(res.status).toBe(200);
+  it("sends Huntress's test event to Jira for the enabled org, once per delivery", async () => {
+    const body = JSON.stringify(TEST_EVENT);
+    const s = await sign(body, "msg_test_1");
+    const send = async (): Promise<Response> => {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(
+        new Request(`${HOST}${PATH}`, {
+          method: "POST",
+          headers: { "svix-id": s.id, "svix-timestamp": s.ts, "svix-signature": s.sig },
+          body,
+        }),
+        env,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      return res;
+    };
+    expect(await (await send()).json()).toMatchObject({ forwarded: true, test: true });
+    expect(jiraCreates).toHaveLength(1);
+    const fields = jiraCreates[0]!.fields as Record<string, unknown>;
+    expect(fields.summary).toBe("Huntress webhook test");
+    expect(JSON.stringify(fields.description)).toContain("Hello World");
+    await send(); // redelivery of the same message
+    expect(jiraCreates).toHaveLength(1);
+  });
+
+  it("ignores a test event when no organization is enabled", async () => {
+    (env as unknown as Record<string, string | undefined>).HUNTRESS_WEBHOOK_ORGS = undefined;
+    expect(await (await post(TEST_EVENT)).json()).toMatchObject({ ignored: "no organizations enabled" });
     expect(jiraCreates).toHaveLength(0);
   });
 
@@ -375,6 +404,44 @@ describe("POST /v1/huntress/webhook", () => {
     expect(jiraCreates).toHaveLength(1);
     expect(jiraComments).toHaveLength(1);
     expect(jiraTransitions).toHaveLength(1);
+  });
+
+  it("posts a Huntress comment to the Jira issue, once per delivery", async () => {
+    await post(report("incident_report.created"));
+    const payload = { ...report("incident_report.comment_added"), comment: "Remediation plan approved." };
+    const body = JSON.stringify(payload);
+    const s = await sign(body, "msg_comment_1");
+    const send = async (): Promise<Response> => {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(
+        new Request(`${HOST}${PATH}`, {
+          method: "POST",
+          headers: { "svix-id": s.id, "svix-timestamp": s.ts, "svix-signature": s.sig },
+          body,
+        }),
+        env,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      return res;
+    };
+    expect(await (await send()).json()).toMatchObject({ commented: true });
+    expect(jiraCommentBodies).toHaveLength(1);
+    expect(jiraCommentBodies[0]).toContain("Remediation plan approved.");
+    await send(); // Huntress retry of the same message
+    expect(jiraCommentBodies).toHaveLength(1);
+  });
+
+  it("queues a comment behind a create that is still retrying", async () => {
+    jiraDown = true;
+    await post(report("incident_report.created"));
+    await post({ ...report("incident_report.comment_added"), comment: "Approved." });
+    jiraDown = false;
+    await env.DB.prepare(`UPDATE pending_jira SET created_at = '2000-01-01T00:00:0' || id || 'Z'`).run();
+    await flushPendingJira(env);
+    expect(jiraCreates).toHaveLength(1);
+    expect(jiraCommentBodies).toHaveLength(1);
+    expect(jiraTransitions).toHaveLength(0);
   });
 
   it("answers 405 to a GET", async () => {

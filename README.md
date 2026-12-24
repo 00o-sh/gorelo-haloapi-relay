@@ -898,7 +898,9 @@ forwarded; **everything else is dropped** (answered 200 so Huntress doesn't retr
 |---|---|
 | `incident_report.created` / `escalation.created` | creates a Jira issue in the org's mapped client's `JIRA_TARGETS` entry (deduped by family + id) |
 | `incident_report.closed` / `escalation.closed` (also `…resolved`/`…dismissed`) | comments on + transitions that issue (`resolvedTransition`) |
-| anything else (`test.event`, `…comment_added`, `platform_action.*`, …) | acknowledged (200) and ignored |
+| `test.event` (Huntress's "Send test event") | opens a "Huntress webhook test" Jira issue for each enabled org, to prove the path end to end |
+| `incident_report.comment_added` / `escalation.comment_added` | posts the comment (e.g. "remediation plan approved by …") on that issue, once per delivery |
+| anything else (`platform_action.*`, …) | acknowledged (200) and ignored |
 
 An escalation lists its organizations in `organizations: [{id, name}]`; it is forwarded
 when **any** of them is in `HUNTRESS_WEBHOOK_ORGS` (the first match picks the client).

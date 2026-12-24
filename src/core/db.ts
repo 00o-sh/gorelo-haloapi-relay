@@ -130,6 +130,14 @@ export async function initSchema(db: D1Database): Promise<void> {
         closed_at  TEXT
       )`,
     ),
+    // Huntress webhook deliveries already acted on, by Svix message id — dedups events
+    // that carry no id of their own (comments, test events) across Huntress retries.
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS huntress_deliveries (
+        msg_id     TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL
+      )`,
+    ),
     // Monitoring alerts (POST /v1/alerts -> Gorelo's native POST /v1/alerts/). One row
     // per `dedupe_key` — the stable identity a monitoring source (e.g. an on-prem SQL
     // server) reuses across retries. `status` is our own lifecycle ('open' |
@@ -630,6 +638,15 @@ export async function getHuntressReport(db: D1Database, reportId: string): Promi
     .first<HuntressReportRow>();
 }
 
+/** Record a delivery by Svix message id. Returns false when it was already recorded. */
+export async function claimHuntressDelivery(db: D1Database, msgId: string, at: string): Promise<boolean> {
+  const r = await db
+    .prepare(`INSERT INTO huntress_deliveries (msg_id, created_at) VALUES (?,?) ON CONFLICT(msg_id) DO NOTHING`)
+    .bind(msgId, at)
+    .run();
+  return (r.meta?.changes ?? 0) > 0;
+}
+
 /** Mark a report closed. Returns false when it was already closed (a redelivery). */
 export async function closeHuntressReport(db: D1Database, reportId: string, closedAt: string): Promise<boolean> {
   const r = await db
@@ -644,7 +661,7 @@ export async function closeHuntressReport(db: D1Database, reportId: string, clos
 /** A queued Jira job: create an issue, or close one, for a co-managed client. */
 export interface PendingJiraRow {
   id: number;
-  kind: string; // "create" | "close"
+  kind: string; // "create" | "close" | "comment"
   client_id: number;
   halo_id: number | null;
   payload: string; // JSON — the create fields or the close details

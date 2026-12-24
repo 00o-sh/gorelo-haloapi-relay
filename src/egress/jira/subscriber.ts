@@ -11,6 +11,7 @@ import { notiflyUrls } from "../../core/notify.js";
 import type { Env } from "../../core/types.js";
 import type {
   EventContext,
+  TicketCommentedEvent,
   TicketCreatedEvent,
   TicketEventSubscriber,
   TicketResolvedEvent,
@@ -157,6 +158,51 @@ async function resolveAndClose(
   }
 }
 
+/**
+ * Append a source comment to the mirrored issue. Looks the issue key up from the ledger;
+ * if the create is still in the retry queue, queues the comment behind it (same as a
+ * deferred close). Never throws; a failure is queued for the cron flush.
+ */
+async function commentOnIssue(
+  env: Env,
+  clientId: number,
+  target: JiraTarget,
+  haloId: number,
+  text: string,
+): Promise<void> {
+  try {
+    const original = await getCreatedTicket(env.DB, haloId);
+    const issueKey = original?.jira_issue_key;
+    if (!issueKey) {
+      if (await hasPendingJiraCreate(env.DB, haloId)) {
+        await putPendingJira(env.DB, {
+          kind: "comment",
+          clientId,
+          haloId,
+          payload: JSON.stringify({ haloId, text }),
+          createdAt: nowIso(),
+        });
+      }
+      return; // never mirrored -> nothing to comment on
+    }
+    try {
+      await new JiraClient(target).addComment(issueKey, text);
+      breadcrumb(`JIRA commented on issue ${issueKey} (client=${clientId})`);
+    } catch (err) {
+      await putPendingJira(env.DB, {
+        kind: "comment",
+        clientId,
+        haloId,
+        payload: JSON.stringify({ issueKey, text }),
+        createdAt: nowIso(),
+      });
+      breadcrumb(`JIRA comment failed (issue ${issueKey} client=${clientId}), queued for retry: ${describeError(err)}`);
+    }
+  } catch (err) {
+    breadcrumb(`JIRA comment lookup failed halo_id=${haloId}: ${describeError(err)}`);
+  }
+}
+
 /** The egress subscriber registered with the event spine (see index.ts). */
 export const jiraSubscriber: TicketEventSubscriber = {
   onTicketCreated(event: TicketCreatedEvent, { env, ctx }: EventContext): void {
@@ -174,6 +220,15 @@ export const jiraSubscriber: TicketEventSubscriber = {
     const target = jiraTargetFor(env, clientId);
     if (!target) return; // client not enrolled -> no-op
     ctx?.waitUntil(resolveAndClose(env, clientId, target, event.original.haloId));
+  },
+
+  onTicketCommented(event: TicketCommentedEvent, { env, ctx }: EventContext): void {
+    if (!jiraEnabled(env)) return;
+    const clientId = event.original.clientId;
+    if (clientId == null || !event.text.trim()) return;
+    const target = jiraTargetFor(env, clientId);
+    if (!target) return; // client not enrolled -> no-op
+    ctx?.waitUntil(commentOnIssue(env, clientId, target, event.original.haloId, event.text));
   },
 };
 
@@ -210,6 +265,14 @@ export async function flushPendingJira(env: Env, limit = JIRA_FLUSH_LIMIT): Prom
         const key = await new JiraClient(target).createIssue(input);
         if (row.halo_id != null) await setCreatedTicketJiraKey(env.DB, row.halo_id, key);
         breadcrumb(`JIRA flush created issue ${key} (client=${row.client_id} halo_id=${row.halo_id})`);
+      } else if (row.kind === "comment") {
+        const parsed = JSON.parse(row.payload) as { issueKey?: string; haloId?: number; text: string };
+        const issueKey =
+          parsed.issueKey ??
+          (parsed.haloId != null ? (await getCreatedTicket(env.DB, parsed.haloId))?.jira_issue_key : null);
+        if (!issueKey) throw new Error(`no Jira issue yet for halo_id=${parsed.haloId ?? "?"}`);
+        await new JiraClient(target).addComment(issueKey, parsed.text);
+        breadcrumb(`JIRA flush commented on issue ${issueKey} (client=${row.client_id})`);
       } else {
         const parsed = JSON.parse(row.payload) as { issueKey?: string; haloId?: number };
         // A deferred close carries only the ledger id; its create should have landed by
@@ -259,7 +322,7 @@ async function postJiraDeadLetter(
 ): Promise<void> {
   const urls = notiflyUrls(env);
   if (!urls.length) return;
-  const verb = info.kind === "close" ? "close" : "create";
+  const verb = info.kind === "close" ? "close" : info.kind === "comment" ? "comment" : "create";
   const results = await notify(
     { urls },
     {

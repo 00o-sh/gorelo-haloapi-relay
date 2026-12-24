@@ -10,3 +10,10 @@ CREATE TABLE IF NOT EXISTS huntress_reports (
   created_at TEXT NOT NULL,
   closed_at  TEXT
 );
+
+-- Deliveries already acted on, by Svix message id (dedups comments/test events, which
+-- carry no id of their own, across Huntress retries).
+CREATE TABLE IF NOT EXISTS huntress_deliveries (
+  msg_id     TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
