@@ -919,7 +919,8 @@ signature is a 401; an unset secret is a 503 (fail closed).
 2. Copy the endpoint's signing secret (⋯ → View Signing Secret):
    `wrangler secret put HUNTRESS_WEBHOOK_SECRET`
 3. Map the Huntress organization to the Gorelo client whose Jira should receive it:
-   `wrangler secret put HUNTRESS_WEBHOOK_ORGS` with e.g. `{"12345": 15567}`.
+   `HUNTRESS_WEBHOOK_ORGS` in `wrangler.toml` `[vars]`, e.g. `'{"12345": 15567}'`
+   (ids only, not a secret; empty on staging/dev).
 4. That Gorelo client needs a `JIRA_TARGETS` entry and `ENABLE_JIRA="true"`
    (see [Jira output](#jira-output-egress)). Without one, the report is recorded but
    nothing reaches Jira.
