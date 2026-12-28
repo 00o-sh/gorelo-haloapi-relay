@@ -103708,6 +103708,14 @@
             "type": "boolean",
             "nullable": true
           },
+          "custom_buttons_can_always_edit_assets": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "all_newmethod": {
+            "type": "boolean",
+            "nullable": true
+          },
           "hosted_group": {
             "type": "string",
             "nullable": true
@@ -151578,6 +151586,10 @@
             "nullable": true
           },
           "qbo_company_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "xero_tenant_id": {
             "type": "string",
             "nullable": true
           },
