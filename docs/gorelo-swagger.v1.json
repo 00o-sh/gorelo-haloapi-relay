@@ -24742,6 +24742,12 @@
             "description": "Show the client the hours left in the block in the client portal. Default false.",
             "nullable": true
           },
+          "ApplyWorkTypeMultiplier": {
+            "type": "boolean",
+            "description": "Take time off the block at its work type's multiplier, so 1 hour at 2x takes 2 hours. Default\r\nfalse. Changing it on an existing line doesn't change time already logged.",
+            "nullable": true,
+            "example": true
+          },
           "TemplateId": {
             "type": "integer",
             "description": "A Block Hours Template id, or 0 for Custom. With a template, Balance and Price come from it and\r\nare refused on the request, as the app disables both once a template is picked. Required on a\r\nnew line.",
@@ -24786,6 +24792,10 @@
           "ShowRemainingHoursInClientPortal": {
             "type": "boolean",
             "description": "Whether the client portal shows the client the hours left in the block."
+          },
+          "ApplyWorkTypeMultiplier": {
+            "type": "boolean",
+            "description": "Whether time is taken off the block at its work type's multiplier: when true, 1 hour at 2x takes\r\n2 hours. Time logged before it was turned on stays one to one until it is edited."
           },
           "TemplateId": {
             "type": "integer",
@@ -32556,6 +32566,12 @@
             "description": "Show the client the hours left in the allocation in the client portal. Default false.",
             "nullable": true
           },
+          "ApplyWorkTypeMultiplier": {
+            "type": "boolean",
+            "description": "Take time off the allocation at its work type's multiplier, so 1 hour at 2x takes 2 hours. Default\r\nfalse. Changing it on an existing line doesn't change time already logged.",
+            "nullable": true,
+            "example": true
+          },
           "AllocatedHours": {
             "type": "number",
             "description": "Hours included each billing period. Required on a new line.",
@@ -32587,6 +32603,10 @@
           "ShowRemainingHoursInClientPortal": {
             "type": "boolean",
             "description": "Whether the client portal shows the client the hours left in the allocation."
+          },
+          "ApplyWorkTypeMultiplier": {
+            "type": "boolean",
+            "description": "Whether time is taken off the allocation at its work type's multiplier: when true, 1 hour at 2x takes\r\n2 hours. Time logged before it was turned on stays one to one until it is edited."
           },
           "AllocatedHours": {
             "type": "number",
